@@ -46,7 +46,7 @@ objc2-foundation = { version = "0.3", features = ["NSString", "NSProcessInfo"] }
 
 # Windows 专用：磁盘剩余空间与原生窗口轮廓
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
