@@ -3,6 +3,7 @@
 //! B 站 DASH 直链可能指向 PCDN 节点（速度不稳定、易挂起）。这里按查询参数
 //! `os` 与 host 特征把候选 URL 归为「官方镜像 / UPOS / BCache / 其他」，
 //! 优先返回官方镜像；没有镜像时把可归并的节点改写为官方镜像域名。
+//! 全部原始地址保留在首选地址之后并稳定去重，供 CDN 拒绝时回退。
 //! 逻辑来自对公开接口返回值的观察，测试固定了归并顺序与改写结果。
 
 /// 官方镜像域名（按顺序轮换）。
@@ -53,7 +54,11 @@ fn inspect(url: &str) -> Option<Candidate<'_>> {
         Origin::Other
     };
 
-    Some(Candidate { url, host: host_plain, origin })
+    Some(Candidate {
+        url,
+        host: host_plain,
+        origin,
+    })
 }
 
 fn replace_host(url: &str, host: &str, replacement: &str) -> String {
@@ -71,32 +76,46 @@ fn replace_host(url: &str, host: &str, replacement: &str) -> String {
     }
 }
 
-/// 返回按「官方镜像优先」重排/改写后的 URL 列表。
+/// 返回「官方镜像优先」且保留全部原始地址作为回退的去重 URL 列表。
 pub fn filter_urls(urls: &[String]) -> Vec<String> {
     let candidates: Vec<Candidate<'_>> = urls.iter().filter_map(|u| inspect(u)).collect();
-    let mirrors: Vec<&Candidate<'_>> = candidates.iter().filter(|c| c.origin == Origin::Mirror).collect();
-    let upos: Vec<&Candidate<'_>> = candidates.iter().filter(|c| c.origin == Origin::Upos).collect();
-    let bcache: Vec<&Candidate<'_>> = candidates.iter().filter(|c| c.origin == Origin::Bcache).collect();
+    let mirrors: Vec<&Candidate<'_>> = candidates
+        .iter()
+        .filter(|c| c.origin == Origin::Mirror)
+        .collect();
+    let upos: Vec<&Candidate<'_>> = candidates
+        .iter()
+        .filter(|c| c.origin == Origin::Upos)
+        .collect();
+    let bcache: Vec<&Candidate<'_>> = candidates
+        .iter()
+        .filter(|c| c.origin == Origin::Bcache)
+        .collect();
 
-    if !mirrors.is_empty() {
+    let mut preferred = if !mirrors.is_empty() {
         let mut out: Vec<String> = mirrors.iter().map(|c| c.url.to_string()).collect();
         if out.len() < 2 {
             out.extend(upos.iter().map(|c| c.url.to_string()));
         }
-        return out;
-    }
-
-    let rewrite_from: &[&Candidate<'_>] = if !upos.is_empty() { &upos } else { &bcache };
-    if rewrite_from.is_empty() {
-        return urls.to_vec();
-    }
-    rewrite_from
-        .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            replace_host(candidate.url, candidate.host, MIRRORS[index % MIRRORS.len()])
-        })
-        .collect()
+        out
+    } else {
+        let rewrite_from: &[&Candidate<'_>] = if !upos.is_empty() { &upos } else { &bcache };
+        rewrite_from
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| {
+                replace_host(
+                    candidate.url,
+                    candidate.host,
+                    MIRRORS[index % MIRRORS.len()],
+                )
+            })
+            .collect()
+    };
+    preferred.extend(urls.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    preferred.retain(|url| seen.insert(url.clone()));
+    preferred
 }
 
 #[cfg(test)]
@@ -104,45 +123,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefers_mirror() {
+    fn prefers_mirror_and_keeps_original_fallbacks() {
         let urls = vec![
             "https://mcdn.bilivideo.com/v.m4s?os=mcdn".to_string(),
             "https://upos-sz-mirror08h.bilivideo.com/v.m4s?os=uposbv".to_string(),
         ];
         let out = filter_urls(&urls);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].contains("mirror08h"));
+        assert_eq!(
+            out,
+            vec![
+                "https://upos-sz-mirror08h.bilivideo.com/v.m4s?os=uposbv".to_string(),
+                "https://mcdn.bilivideo.com/v.m4s?os=mcdn".to_string(),
+            ]
+        );
     }
 
     #[test]
-    fn replaces_upos_host_with_official_mirror() {
-        let urls = vec!["https://xy123.above-c.mcdn.bilivideo.com/v.m4s?e=1&os=upos".to_string()];
-        let out = filter_urls(&urls);
-        assert_eq!(out.len(), 1);
-        assert!(
-            out[0].starts_with("https://upos-sz-mirrorali.bilivideo.com/"),
-            "{}",
-            out[0]
+    fn replaces_upos_host_and_keeps_source_as_fallback() {
+        let original = "https://xy123.above-c.mcdn.bilivideo.com/v.m4s?e=1&os=upos".to_string();
+        let out = filter_urls(std::slice::from_ref(&original));
+        assert_eq!(
+            out,
+            vec![
+                "https://upos-sz-mirrorali.bilivideo.com/v.m4s?e=1&os=upos".to_string(),
+                original,
+            ]
         );
-        assert!(out[0].ends_with("v.m4s?e=1&os=upos"));
     }
 
     #[test]
     fn keeps_others_when_no_official() {
         let urls = vec!["https://p2p.example.com/v.m4s?os=abc".to_string()];
         let out = filter_urls(&urls);
-        assert_eq!(out.len(), 1);
-        assert!(out[0].contains("p2p.example.com"));
+        assert_eq!(out, urls);
     }
 
     #[test]
-    fn bcache_rotation() {
+    fn bcache_rotation_preserves_source_order_as_fallback() {
         let urls = vec![
             "https://cn-xyz.example.com/a.m4s?os=bcache".to_string(),
             "https://cn-abc.example.com/b.m4s?os=bcache".to_string(),
         ];
         let out = filter_urls(&urls);
-        assert!(out[0].starts_with("https://upos-sz-mirrorali.bilivideo.com/"));
-        assert!(out[1].starts_with("https://upos-sz-mirrorcos.bilivideo.com/"));
+        assert_eq!(
+            out,
+            vec![
+                "https://upos-sz-mirrorali.bilivideo.com/a.m4s?os=bcache".to_string(),
+                "https://upos-sz-mirrorcos.bilivideo.com/b.m4s?os=bcache".to_string(),
+                urls[0].clone(),
+                urls[1].clone(),
+            ]
+        );
+    }
+
+    #[test]
+    fn deduplicates_urls_without_changing_candidate_order() {
+        let urls = vec![
+            "https://upos-sz-mirror08h.bilivideo.com/v.m4s?os=uposbv".to_string(),
+            "https://mcdn.bilivideo.com/v.m4s?os=mcdn".to_string(),
+            "https://upos-sz-mirror08h.bilivideo.com/v.m4s?os=uposbv".to_string(),
+            "https://mcdn.bilivideo.com/v.m4s?os=mcdn".to_string(),
+        ];
+        let out = filter_urls(&urls);
+        assert_eq!(out, urls[..2]);
     }
 }
